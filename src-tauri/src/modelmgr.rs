@@ -28,8 +28,8 @@ pub fn catalog() -> Vec<ModelSpec> {
         spec("whisper-large-v3-turbo-q5_0", "whisper", "High Accuracy (Whisper Large v3 Turbo, compressed)", w, "ggml-large-v3-turbo-q5_0.bin", 574_000_000, Some("e050f7970618a659205450ad97eb95a18d69c9ee"), "MIT", "Near-best accuracy. Fast on Apple Silicon; slower on Windows.", 0, 0.0),
         spec("vad-silero", "vad", "Silence detection (Silero VAD)", "ggml-org/whisper-vad", "ggml-silero-v6.2.0.bin", 900_000, None, "MIT", "Skips long silences so transcription is faster and cleaner.", 0, 0.0),
         spec("qwen3-1.7b", "llm", "Compact (Qwen3 1.7B)", "unsloth/Qwen3-1.7B-GGUF", "Qwen3-1.7B-Q4_K_M.gguf", 1_110_000_000, None, "Apache 2.0", "For 8 GB computers. Basic summaries.", 8192, 8.0),
-        spec("qwen3-4b-2507", "llm", "Recommended (Qwen3 4B Instruct 2507)", "unsloth/Qwen3-4B-Instruct-2507-GGUF", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf", 2_500_000_000, None, "Apache 2.0", "Detailed, well-organized notes. Best for 16–32 GB.", 16384, 12.0),
-        spec("qwen3-30b-a3b-2507", "llm", "Premium (Qwen3 30B-A3B Instruct 2507)", "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF", "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf", 18_600_000_000, None, "Apache 2.0", "Highest quality. Needs 36 GB+ memory (Apple Silicon recommended).", 32768, 36.0),
+        spec("qwen3-4b-2507", "llm", "Recommended (Qwen3 4B Instruct 2507)", "unsloth/Qwen3-4B-Instruct-2507-GGUF", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf", 2_500_000_000, None, "Apache 2.0", "Detailed, well-organized notes. Best for 12–31 GB (Premium is better with 32 GB+).", 16384, 12.0),
+        spec("qwen3-30b-a3b-2507", "llm", "Premium (Qwen3 30B-A3B Instruct 2507)", "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF", "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf", 18_600_000_000, None, "Apache 2.0", "Best understanding of who said what and why — the most accurate notes. About as fast as Recommended on Apple Silicon. Needs 32 GB+ memory; close other big apps while it writes.", 32768, 32.0),
     ]
 }
 
@@ -37,7 +37,7 @@ pub fn recommended() -> (String, String) {
     let gb = crate::sysinfo::memory_gb();
     let fast_gpu = crate::engines::gpu_available();
     let whisper = if fast_gpu && gb >= 12.0 { "whisper-large-v3-turbo-q5_0" } else { "whisper-small" };
-    let llm = if gb >= 36.0 && fast_gpu { "qwen3-30b-a3b-2507" } else if gb >= 12.0 { "qwen3-4b-2507" } else { "qwen3-1.7b" };
+    let llm = if gb >= 32.0 && fast_gpu { "qwen3-30b-a3b-2507" } else if gb >= 12.0 { "qwen3-4b-2507" } else { "qwen3-1.7b" };
     (whisper.into(), llm.into())
 }
 

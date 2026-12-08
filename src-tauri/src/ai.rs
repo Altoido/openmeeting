@@ -196,22 +196,58 @@ type SharedDb = Arc<Mutex<Db>>;
 
 fn msgs(user: String) -> Vec<(String, String)> { vec![("system".into(), system()), ("user".into(), user)] }
 
-async fn notes_call(model: &Path, prompt: String, max_tokens: usize) -> Result<Notes> {
+/// Returns (notes, incomplete). `incomplete` = the model hit its length limit, so the notes were
+/// salvaged from cut-off output and may be missing the end.
+async fn notes_call(model: &Path, prompt: String, max_tokens: usize) -> Result<(Notes, bool)> {
     let schema = schema("notes");
     let mut last = anyhow!("unknown");
     for attempt in 0..2 {
-        match engines::complete(model, &msgs(prompt.clone()), max_tokens, if attempt == 0 { 0.2 } else { 0.05 }, schema.as_ref()).await {
-            Ok(out) => match serde_json::from_str::<Notes>(&extract_json(&out)) { Ok(n) => return Ok(sanitize(n)), Err(e) => last = anyhow!("The model's notes could not be read: {e}") },
+        match engines::complete_ex(model, &msgs(prompt.clone()), max_tokens, if attempt == 0 { 0.2 } else { 0.05 }, schema.as_ref()).await {
+            Ok((out, cut)) => match parse_notes(&out) {
+                Some((n, repaired)) => return Ok((sanitize(n), cut || repaired)),
+                None => {
+                    crate::paths::log(&format!("unreadable notes (cut off: {cut}), ending: …{}", out.chars().rev().take(200).collect::<String>().chars().rev().collect::<String>()));
+                    last = anyhow!("The model's notes could not be read.");
+                }
+            },
             Err(e) => last = e,
         }
     }
     Err(last)
 }
 
+/// Extracts notes for a block of transcript lines. If the notes don't fit in the model's answer,
+/// the block is split in half and each half is read separately, so nothing is lost.
+fn extract_block<'a>(model: &'a Path, ls: Vec<Line>, part: usize, total: usize, max_tokens: usize, depth: u32, bg: &'a str)
+    -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Notes>> + Send + 'a>> {
+    Box::pin(async move {
+        let range = format!("{} to {}", stamp(ls[0].start), stamp(ls[ls.len() - 1].end));
+        let ctxline = format!("{}{bg}", if total > 1 || depth > 0 { "(The meeting was split into parts because it is long; extract only from this part.)\n" } else { "" });
+        let p = fill("extract.txt", &[("PART", &part.to_string()), ("TOTAL", &total.to_string()), ("RANGE", &range), ("CONTEXT", &ctxline), ("TRANSCRIPT", &render(&ls))]);
+        let res = notes_call(model, p, max_tokens).await;
+        let can_split = ls.len() >= 6 && depth < 3;
+        match res {
+            Ok((n, false)) => Ok(n),
+            Ok((n, true)) if !can_split => Ok(n),
+            Err(e) if !can_split => Err(e),
+            _ => {
+                crate::paths::log(&format!("notes for {range} didn't fit; reading it in two halves"));
+                let mid = ls.len() / 2;
+                let a = extract_block(model, ls[..mid].to_vec(), part, total, max_tokens, depth + 1, bg).await?;
+                let b = extract_block(model, ls[mid..].to_vec(), part, total, max_tokens, depth + 1, bg).await?;
+                let mut both = ensure_retained(Notes { purpose: a.purpose.clone(), executive_summary: format!("{} {}", a.executive_summary, b.executive_summary).trim().into(),
+                    topics: [a.topics.clone(), b.topics.clone()].concat(), quotes: [a.quotes.clone(), b.quotes.clone()].concat(), ..Default::default() }, &[a, b]);
+                both.quotes.truncate(6);
+                Ok(both)
+            }
+        }
+    })
+}
+
 pub struct SummaryResult { pub summary: Summary, pub notes: Notes, pub tldr: Option<String>, pub title: Option<String>, pub parts: usize }
 
 pub async fn summarize(db: SharedDb, mid: &str, tpl: &Template, want_title: bool, model: &Path, progress: impl Fn(&str, f64)) -> Result<SummaryResult> {
-    let (meeting, segs, names) = { let d = db.lock().unwrap(); (d.meeting(mid).ok_or_else(|| anyhow!("meeting not found"))?, d.segments(mid), d.speakers(mid)) };
+    let (meeting, segs, names) = { let d = db.lock().unwrap(); (d.meeting(mid).ok_or_else(|| anyhow!("meeting not found"))?, d.segments_for_notes(mid), d.speakers(mid)) };
     if segs.is_empty() { return Err(anyhow!("This meeting has no transcript yet.")); }
     let ls = lines(&segs, &names, 45.0);
     let transcript = render(&ls);
@@ -220,18 +256,17 @@ pub async fn summarize(db: SharedDb, mid: &str, tpl: &Template, want_title: bool
     let real = engines::token_count(model, &transcript).await;
     let ratio = (real as f64 / est(&transcript).max(1) as f64).clamp(0.5, 2.0);
     let map_reserve = (ctx / 4).clamp(1200, 3000);
+    let map_reserve: usize = std::env::var("OMN_TEST_MAP_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(map_reserve);
     let chunk_budget = ctx.saturating_sub(1100 + map_reserve + 200);
-    let h = hash(&[&transcript, &model.display().to_string(), &prompt("extract.txt"), &prompt("merge.txt")]);
+    let bg = crate::review::background(&crate::settings::get().team_context, &meeting.context);
+    let h = hash(&[&transcript, &model.display().to_string(), &prompt("extract.txt"), &prompt("merge.txt"), &bg]);
 
     let chunks = split(&ls, chunk_budget, ratio);
     let mut parts = vec![];
     for (i, ch) in chunks.iter().enumerate() {
         progress(&if chunks.len() > 1 { format!("Reading part {} of {}…", i + 1, chunks.len()) } else { "Reading the transcript…".into() }, 0.05 + 0.55 * i as f64 / chunks.len() as f64);
         if let Some(n) = db.lock().unwrap().chunk_note(mid, 0, i as i64, &h).and_then(|j| serde_json::from_str::<Notes>(&j).ok()) { parts.push(n); continue; }
-        let range = format!("{} to {}", stamp(ch[0].start), stamp(ch[ch.len() - 1].end));
-        let ctxline = if chunks.len() > 1 { "(The meeting was split into parts because it is long; extract only from this part.)\n" } else { "" };
-        let n = notes_call(model, fill("extract.txt", &[("PART", &(i + 1).to_string()), ("TOTAL", &chunks.len().to_string()), ("RANGE", &range),
-                                                         ("CONTEXT", ctxline), ("TRANSCRIPT", &render(ch))]), map_reserve).await?;
+        let n = extract_block(model, ch.clone(), i + 1, chunks.len(), map_reserve, 0, &bg).await?;
         db.lock().unwrap().save_chunk_note(mid, 0, i as i64, &h, &serde_json::to_string(&n)?);
         parts.push(n);
     }
@@ -253,7 +288,12 @@ pub async fn summarize(db: SharedDb, mid: &str, tpl: &Template, want_title: bool
             if let Some(n) = db.lock().unwrap().chunk_note(mid, level, gi as i64, &h).and_then(|j| serde_json::from_str::<Notes>(&j).ok()) { next.push(n); continue; }
             let payload = g.iter().enumerate().map(|(i, n)| format!("PART {}:\n{}", i + 1, serde_json::to_string(n).unwrap_or_default())).collect::<Vec<_>>().join("\n\n");
             let merged = match notes_call(model, fill("merge.txt", &[("COUNT", &g.len().to_string()), ("NOTES", &payload)]), map_reserve).await {
-                Ok(m) => m, Err(e) => { crate::paths::log(&format!("merge failed, deterministic merge: {e}")); Notes::default() } };
+                Ok((m, false)) => m,
+                Ok((mut m, true)) => {   // cut off: keep what was merged and add back any topics it didn't reach
+                    for n in g.iter() { for t in &n.topics { if !m.topics.iter().any(|x| similar(&x.title, &t.title)) { m.topics.push(t.clone()); } } }
+                    m
+                }
+                Err(e) => { crate::paths::log(&format!("merge failed, deterministic merge: {e}")); Notes { topics: g.iter().flat_map(|n| n.topics.clone()).collect(), ..Default::default() } } };
             let merged = ensure_retained(merged, g);
             db.lock().unwrap().save_chunk_note(mid, level, gi as i64, &h, &serde_json::to_string(&merged)?);
             next.push(merged);
@@ -261,7 +301,10 @@ pub async fn summarize(db: SharedDb, mid: &str, tpl: &Template, want_title: bool
         parts = next; level += 1;
         if level > 8 { parts = vec![ensure_retained(Notes::default(), &parts)]; }
     }
-    let notes = parts.pop().unwrap_or_default();
+    let mut notes = parts.pop().unwrap_or_default();
+    // second look: every decision and task next to the part of the transcript it came from
+    progress("Double-checking decisions and tasks…", 0.7);
+    crate::review::review(model, &mut notes, &ls, &bg, (ctx / 2).max(1500)).await;
 
     progress(&format!("Writing {}…", tpl.name), 0.75);
     let compose_reserve = (ctx / 3).clamp(1500, 4096);
@@ -273,8 +316,8 @@ pub async fn summarize(db: SharedDb, mid: &str, tpl: &Template, want_title: bool
     let include = chunks.len() == 1 && real + ntok + est(user_notes) <= budget;
     let speakers: Vec<String> = { let mut s: Vec<String> = ls.iter().filter_map(|l| l.speaker.clone()).collect::<HashSet<_>>().into_iter().collect(); s.sort(); s };
     let date = chrono::DateTime::from_timestamp(meeting.created_at as i64, 0).map(|d| d.with_timezone(&chrono::Local).format("%B %-d, %Y %-I:%M %p").to_string()).unwrap_or_default();
-    let meta = format!("Title: {}\nDate: {}\nDuration: {} min\nSpeakers in transcript: {}", meeting.title, date, (meeting.duration / 60.0).round(),
-                       if speakers.is_empty() { "not labeled".into() } else { speakers.join(", ") });
+    let meta = format!("Title: {}\nDate: {}\nDuration: {} min\nSpeakers in transcript: {}{}", meeting.title, date, (meeting.duration / 60.0).round(),
+                       if speakers.is_empty() { "not labeled".into() } else { speakers.join(", ") }, if bg.is_empty() { String::new() } else { format!("\n{}", bg.trim_end()) });
     let un = if user_notes.is_empty() { String::new() } else { format!("\nNOTES TYPED BY THE USER DURING THE MEETING (treat as accurate):\n{user_notes}\n") };
     let tr = if include { format!("\nFULL TRANSCRIPT:\n{transcript}\n") } else { String::new() };
     let p = fill("compose.txt", &[("META", &meta), ("TEMPLATE_NAME", &tpl.name), ("TEMPLATE", &tpl.instructions),
@@ -299,7 +342,9 @@ pub async fn tldr(model: &Path, notes: &Notes, meta: &str, user_notes: &str, ctx
     let un = if user_notes.is_empty() { String::new() } else { format!("\nNOTES TYPED BY THE USER DURING THE MEETING:\n{}\n", user_notes.chars().take(2000).collect::<String>()) };
     let p = fill("tldr.txt", &[("MAX_WORDS", &(TLDR_MAX_WORDS - 40).to_string()), ("META", meta), ("NOTES", &serde_json::to_string(&c)?), ("USER_NOTES", &un)]);
     let raw = engines::complete(model, &msgs(p), 700, 0.2, None).await?;
-    Ok(limit_words(&clean_markdown(&raw, &tldr_template()), TLDR_MAX_WORDS))
+    // small models sometimes copy the prompt's placeholder ("+N more in the full notes") literally
+    let cleaned: String = clean_markdown(&raw, &tldr_template()).lines().filter(|l| !l.contains("+N more")).collect::<Vec<_>>().join("\n");
+    Ok(limit_words(&cleaned, TLDR_MAX_WORDS))
 }
 
 pub async fn suggest_title(model: &Path, notes: &Notes) -> Result<Option<String>> {
@@ -357,6 +402,8 @@ pub fn select_windows(ls: &[Line], hits: &[f64], budget: usize) -> Vec<Line> {
 
 fn notes_block(d: &Db, m: &Meeting, max_tokens: usize) -> String {
     let mut parts = vec![];
+    let bg = crate::review::background(&crate::settings::get().team_context, &m.context);
+    if !bg.is_empty() { parts.push(bg.trim_end().to_string()); }
     if let Some(s) = d.summaries(&m.id).first() { parts.push(format!("AI SUMMARY ({}):\n{}", s.template_name, s.markdown.chars().take(max_tokens * 3).collect::<String>())); }
     let acts = d.action_items(Some(&m.id));
     if !acts.is_empty() {
@@ -371,7 +418,7 @@ pub fn material(d: &Db, q: &str, mid: Option<&str>, budget: usize) -> (String, S
     let header = |m: &Meeting| format!("=== Meeting: {} — {} ===", m.title, chrono::DateTime::from_timestamp(m.created_at as i64, 0).map(|x| x.with_timezone(&chrono::Local).format("%b %-d, %Y").to_string()).unwrap_or_default());
     if let Some(mid) = mid {
         let Some(m) = d.meeting(mid) else { return (String::new(), String::new()) };
-        let ls = lines(&d.segments(mid), &d.speakers(mid), 45.0);
+        let ls = lines(&d.segments_for_notes(mid), &d.speakers(mid), 45.0);
         let notes = notes_block(d, &m, budget / 4);
         let full = render(&ls);
         if est(&full) + est(&notes) <= budget {
@@ -395,7 +442,7 @@ pub fn material(d: &Db, q: &str, mid: Option<&str>, budget: usize) -> (String, S
         let Some(m) = d.meeting(id) else { continue };
         let mut b = format!("{}\n{}", header(&m), notes_block(d, &m, per / 2));
         let times: Vec<f64> = hits.iter().filter(|h| &h.meeting_id == id && h.kind == "segment").filter_map(|h| h.r#ref.parse().ok()).collect();
-        if !times.is_empty() { b += &format!("\nTRANSCRIPT EXCERPTS:\n{}", render(&select_windows(&lines(&d.segments(id), &d.speakers(id), 45.0), &times, per / 2))); }
+        if !times.is_empty() { b += &format!("\nTRANSCRIPT EXCERPTS:\n{}", render(&select_windows(&lines(&d.segments_for_notes(id), &d.speakers(id), 45.0), &times, per / 2))); }
         if used + est(&b) > budget { break; }
         used += est(&b); blocks.push(b);
     }
@@ -452,6 +499,39 @@ mod tests {
     /// OMN_TEST_LLM=/path/model.gguf OMN_ENGINES_DIR=/path/bin cargo test --lib live_pipeline -- --ignored --nocapture
     #[test]
     #[ignore]
+    fn live_eval() {
+        // OMN_TEST_LLM=model.gguf OMN_TEST_FIXTURE=meeting.json [OMN_TEST_TEAM=…] [OMN_TEST_MCTX=…] [OMN_TEST_NOREVIEW=1] [OMN_TEST_COMPOSE=1]
+        let (Ok(model), Ok(fixture)) = (std::env::var("OMN_TEST_LLM"), std::env::var("OMN_TEST_FIXTURE")) else { return };
+        let fx: Value = serde_json::from_str(&std::fs::read_to_string(&fixture).unwrap()).unwrap();
+        let segs: Vec<Segment> = fx["segments"].as_array().unwrap().iter().enumerate().map(|(i, s)| Segment { id: i as i64, index: i as i64,
+            start: s["start"].as_f64().unwrap(), end: s["end"].as_f64().unwrap(), text: s["text"].as_str().unwrap().into(), original_text: String::new(),
+            speaker: s["speaker"].as_str().map(String::from) }).collect();
+        let names: HashMap<String, String> = fx["speakers"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect();
+        let ls = lines(&segs, &names, 45.0);
+        let bg = crate::review::background(&std::env::var("OMN_TEST_TEAM").unwrap_or_default(), &std::env::var("OMN_TEST_MCTX").unwrap_or_default());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_, _, ctx) = engines::ensure_llama(Path::new(&model)).await.unwrap();
+            let t0 = std::time::Instant::now();
+            let mut n = match std::env::var("OMN_TEST_NOTES") {
+                Ok(f) => serde_json::from_str::<Notes>(&std::fs::read_to_string(f).unwrap()).unwrap(),
+                Err(_) => extract_block(Path::new(&model), ls.clone(), 1, 1, (ctx / 4).clamp(1200, 3000), 0, &bg).await.unwrap(),
+            };
+            eprintln!("extract: {:.0}s", t0.elapsed().as_secs_f64());
+            println!("=== EXTRACTED\n{}", serde_json::to_string_pretty(&serde_json::json!({"decisions": n.decisions, "action_items": n.action_items})).unwrap());
+            if std::env::var("OMN_TEST_NOREVIEW").is_err() {
+                let t1 = std::time::Instant::now();
+                crate::review::review(Path::new(&model), &mut n, &ls, &bg, (ctx / 2).max(1500)).await;
+                eprintln!("review: {:.0}s", t1.elapsed().as_secs_f64());
+                println!("=== REVIEWED\n{}", serde_json::to_string_pretty(&serde_json::json!({"decisions": n.decisions, "action_items": n.action_items})).unwrap());
+            }
+            println!("=== TOPICS\n{}", serde_json::to_string_pretty(&n.topics).unwrap());
+            engines::LLAMA.lock().await.stop();
+        });
+    }
+
+    #[test]
+    #[ignore]
     fn live_pipeline() {
         let Ok(model) = std::env::var("OMN_TEST_LLM") else { return };
         let dir = std::env::temp_dir().join(format!("omn-live-{}", uuid::Uuid::new_v4()));
@@ -492,5 +572,61 @@ mod tests {
             assert_eq!(&docx[..2], b"PK");
             engines::LLAMA.lock().await.stop();
         });
+    }
+}
+
+/// Salvages JSON that was cut off mid-way (the model hit its length limit): returns candidate
+/// documents, best first — the whole text with open strings/arrays/objects closed, then the text
+/// cut back to each earlier element boundary and closed.
+pub fn json_repair_candidates(text: &str) -> Vec<String> {
+    let t = match text.find('{') { Some(i) => &text[i..], None => return vec![] };
+    let closers = |stack: &[char]| stack.iter().rev().map(|c| if *c == '{' { '}' } else { ']' }).collect::<String>();
+    let (mut stack, mut in_str, mut esc) = (Vec::<char>::new(), false, false);
+    let mut cuts: Vec<(usize, Vec<char>)> = vec![];
+    for (i, c) in t.char_indices() {
+        if in_str { if esc { esc = false } else if c == '\\' { esc = true } else if c == '"' { in_str = false } continue; }
+        match c {
+            '"' => in_str = true,
+            '{' | '[' => stack.push(c),
+            '}' | ']' => { stack.pop(); if !stack.is_empty() { cuts.push((i + 1, stack.clone())); } }
+            ',' => cuts.push((i, stack.clone())),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    if !stack.is_empty() || in_str {
+        let mut full = t.trim_end().to_string();
+        if in_str { full.push('"'); }
+        out.push(full.clone() + &closers(&stack));
+    }
+    for (pos, st) in cuts.iter().rev().take(80) {
+        let mut s = t[..*pos].trim_end().trim_end_matches(',').to_string();
+        s.push_str(&closers(st));
+        out.push(s);
+    }
+    out
+}
+
+/// Parses notes, repairing cut-off output if needed. Returns (notes, was_repaired).
+pub fn parse_notes(raw: &str) -> Option<(Notes, bool)> {
+    if let Ok(n) = serde_json::from_str::<Notes>(&extract_json(raw)) { return Some((n, false)); }
+    json_repair_candidates(raw).into_iter().find_map(|c| serde_json::from_str::<Notes>(&c).ok()).map(|n| (n, true))
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+    #[test]
+    fn repairs_cut_off_notes() {
+        let cut = r#"{"purpose":"Plan","executive_summary":"We met.","topics":[{"title":"Budget","details":["$4,200 camp","Fee is $40"]}],"decisions":[{"decision":"Fee is $40","timestamp":"[00:01:59]"},{"decision":"Van tires from facil"#;
+        let (n, repaired) = parse_notes(cut).unwrap();
+        assert!(repaired);
+        assert_eq!(n.topics[0].details.len(), 2);
+        assert!(n.decisions.len() >= 1 && n.decisions[0].decision == "Fee is $40");
+        // real truncated output from the engine, if present
+        if let Ok(real) = std::fs::read_to_string("/tmp/truncated.json") {
+            let (n, _) = parse_notes(&real).expect("real cut-off output should be salvaged");
+            assert!(!n.decisions.is_empty() || !n.topics.is_empty());
+        }
     }
 }

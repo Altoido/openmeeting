@@ -1,0 +1,15 @@
+[package]
+name = "voiceprint"
+version = "1.0.0"
+edition = "2021"
+description = "Voice prints (speaker embeddings) for OpenMeeting Notes: one averaged voice print per speaker from clean clips."
+license = "MIT"
+
+[dependencies]
+sherpa-onnx = "=2.0.3"
+hound = "3.5"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

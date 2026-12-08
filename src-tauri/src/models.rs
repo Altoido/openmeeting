@@ -10,7 +10,7 @@ pub struct Meeting {
     pub audio_file: String,
     pub original_file_name: Option<String>,
     pub source: String,         // recording | imported
-    pub status: String,         // recorded queued preparing transcribing summarizing ready transcribed failed interrupted
+    pub status: String,         // recorded queued preparing transcribing identifying naming summarizing ready transcribed failed interrupted
     pub status_detail: String,
     pub progress: f64,
     pub language: String,
@@ -23,6 +23,17 @@ pub struct Meeting {
     pub transcribed_until: f64,
     pub title_user_set: bool,
     pub tags: Vec<String>,
+    /// how many people were speaking, if the user said (0 = detect automatically)
+    pub num_speakers: i64,
+    /// speaker identification: "" not done yet · "naming" waiting for names · "named" · "skipped" · "off"
+    pub speakers_state: String,
+    /// audio clean-up before transcribing: 0 = follow Settings, 1 = on, 2 = off (chosen when recording/importing)
+    pub enhance_audio: i64,
+    /// where the meeting's date (created_at) came from: "recorded" (made in the app), "file" (date inside the
+    /// file), "name" (file name), "file-time", "manual", "import" (no date found) or "" (older, not checked yet)
+    pub date_source: String,
+    /// what this meeting was for, in the user's words — helps the AI read the transcript
+    pub context: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -103,13 +114,18 @@ pub struct Notes {
 pub struct Topic { pub title: String, pub details: Vec<String> }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
-pub struct Decision { pub decision: String, pub timestamp: Option<String> }
+pub struct Decision { pub decision: String, pub timestamp: Option<String>, #[serde(skip_serializing_if = "String::is_empty")] pub evidence: String }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
-pub struct Action { pub task: String, pub owner: Option<String>, pub due: Option<String>, pub priority: Option<String>, pub timestamp: Option<String> }
+pub struct Action { pub task: String, pub owner: Option<String>, pub due: Option<String>, pub priority: Option<String>, pub timestamp: Option<String>, #[serde(skip_serializing_if = "String::is_empty")] pub evidence: String }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Quote { pub speaker: Option<String>, pub quote: String, pub timestamp: Option<String> }
+
+/// A person in the voice library: what they sound like (averaged voice print) and how much it learned from.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Voice { pub name: String, #[serde(skip)] pub print: Vec<f32>, pub meetings: i64, pub seconds: f64, pub updated_at: f64 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct MindNode { pub label: String, #[serde(default)] pub children: Vec<MindNode> }

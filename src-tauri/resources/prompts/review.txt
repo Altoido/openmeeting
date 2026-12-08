@@ -1,0 +1,14 @@
+Below are action items and decisions that were drafted from a meeting transcript, each followed by the part of the transcript it came from.
+{{CONTEXT}}
+Check each one against its transcript excerpt, reading the excerpt the way someone in the room would have understood it. For each item return:
+- "id": the item's id;
+- "keep": false if the excerpt does not show it (nothing was really agreed or assigned, it was only an idea, a joke or a passing mention), otherwise true;
+- "text": the task or decision, corrected so it says what was actually meant (keep it short);
+- "owner" (action items only): the person who said they would do it or who was asked and accepted. Not the person who asked, and not someone who was only mentioned. null if unclear;
+- "due" (action items only): a deadline said about THIS task in the excerpt, in a few of the words used (e.g. "before the 21st"). null if none was said for this task;
+- "priority" (action items only): "high", "medium" or "low" only if urgency or importance was said; otherwise null.
+
+The transcript comes from speech recognition: read misheard words as what was most likely said. Speaker labels can be wrong on short lines; go by the words when they make clear who is meant.
+
+ITEMS:
+{{ITEMS}}

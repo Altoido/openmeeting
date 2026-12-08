@@ -19,6 +19,9 @@ export function RecordView({ ctx }: { ctx: Ctx }) {
   const [consent, setConsent] = useState(false);
   const [saving, setSaving] = useState(false);
   const [bars, setBars] = useState<number[]>(Array(48).fill(0));
+  const [people, setPeople] = useState(0);
+  const [ignore, setIgnore] = useState(!ctx.settings.identifySpeakers);
+  const [enhance, setEnhance] = useState(ctx.settings.enhanceAudio);
   const s = ctx.settings;
   const timer = useRef<number>();
 
@@ -31,7 +34,7 @@ export function RecordView({ ctx }: { ctx: Ctx }) {
 
   const start = async () => {
     setConsent(false);
-    try { await api.recStart(title.trim() || `Recording — ${new Date().toLocaleString()}`, s.recordingSource, s.inputDevice || null); setNotes(""); setHls([]); }
+    try { await api.recStart(title.trim() || `Recording — ${new Date().toLocaleString()}`, s.recordingSource, s.inputDevice || null, people, ignore, enhance); setNotes(""); setHls([]); }
     catch (e) { ctx.toast(errText(e)); }
   };
   const stop = async () => {
@@ -76,6 +79,8 @@ export function RecordView({ ctx }: { ctx: Ctx }) {
         <div><b>{x.label}</b><div className="muted small">{x.id !== "microphone" && !sysOk ? "Not available on this system in this version yet." : x.help}</div></div></label>)}
       {s.recordingSource !== "system" && <label>Microphone <select value={s.inputDevice} onChange={e => ctx.setSettings({ ...s, inputDevice: e.target.value })}>
         <option value="">System default</option>{devices.map(d => <option key={d}>{d}</option>)}</select></label>}
+      <AudioChoice on={enhance} setOn={setEnhance} />
+      <SpeakerChoice ignore={ignore} setIgnore={setIgnore} people={people} setPeople={setPeople} />
     </div>
     <div className="center">
       <button className="recbtn" title="Start recording" onClick={() => s.consentDismissed ? start() : setConsent(true)}><span /></button>
@@ -96,16 +101,101 @@ function Meter({ label, v }: { label: string; v: number }) {
   return <div className="meter"><span>{label}</span><div><div style={{ width: `${v * 100}%` }} /></div></div>;
 }
 
+/** Per meeting: clean up the audio before transcribing (default from Settings). */
+export function AudioChoice({ on, setOn }: { on: boolean; setOn: (v: boolean) => void }) {
+  return <div className="speakerchoice">
+    <h4>Audio clean-up</h4>
+    <label className="choice"><input type="checkbox" checked={on} onChange={e => setOn(e.target.checked)} />
+      <div><b>Clean up the audio first (noise reduction + speech EQ)</b><div className="muted small">Filters hum and rumble, reduces background noise, adds clarity and evens out quiet and loud voices before transcribing. Your original recording is kept. Adds a few minutes per hour of audio.</div></div></label>
+  </div>;
+}
+
+/** Per meeting: name who said what, or ignore speakers and focus on the information. */
+export function SpeakerChoice({ ignore, setIgnore, people, setPeople }: { ignore: boolean; setIgnore: (v: boolean) => void; people: number; setPeople: (n: number) => void }) {
+  return <div className="speakerchoice">
+    <h4>Who said what?</h4>
+    <label className="choice"><input type="radio" checked={!ignore} onChange={() => setIgnore(false)} />
+      <div><b>Name the speakers</b><div className="muted small">Voices are told apart, you type their names, and the notes say who said what.</div></div></label>
+    {!ignore && <PeopleSelect value={people} onChange={setPeople} />}
+    <label className="choice"><input type="radio" checked={ignore} onChange={() => setIgnore(true)} />
+      <div><b>Ignore speakers — just the information</b><div className="muted small">No speaker step. The transcript and notes focus on what was said, not who said it.</div></div></label>
+  </div>;
+}
+
+/** Optional head count — telling the speaker engine how many people talked makes it noticeably more accurate. */
+export function PeopleSelect({ value, onChange }: { value: number; onChange: (n: number) => void }) {
+  return <label className="people">People speaking <select value={value} onChange={e => onChange(Number(e.target.value))}>
+    <option value={0}>Not sure — detect automatically</option>
+    {Array.from({ length: 15 }, (_, i) => i + 1).map(n => <option key={n} value={n}>{n}</option>)}
+  </select><span className="muted small"> Knowing the number makes telling voices apart more accurate.</span></label>;
+}
+
 export function ImportView({ ctx }: { ctx: Ctx }) {
-  const pick = async () => {
-    const r = await open({ multiple: true, filters: [{ name: "Audio or video", extensions: ["mp3", "wav", "m4a", "aac", "flac", "ogg", "mp4", "mov", "m4v", "webm"] }] });
-    const paths = Array.isArray(r) ? r : r ? [r] : [];
+  const { staged, setStaged } = ctx;
+  const [busy, setBusy] = useState(false);
+  const [people, setPeople] = useState(0);
+  const [ignore, setIgnore] = useState(!ctx.settings.identifySpeakers);
+  const [enhance, setEnhance] = useState(ctx.settings.enhanceAudio);
+  const name = (p: string) => p.split(/[\\/]/).pop() ?? p;
+  const pick = async (kind: "media" | "transcript") => {
+    const r = await open({ multiple: true, filters: kind === "media"
+      ? [{ name: "Audio or video", extensions: ["mp3", "wav", "m4a", "aac", "flac", "ogg", "mp4", "mov", "m4v", "webm"] }]
+      : [{ name: "Transcript", extensions: ["txt", "srt", "vtt"] }] });
+    const paths = (Array.isArray(r) ? r : r ? [r] : []) as string[];
     if (!paths.length) return;
-    try { const ids = await api.importFiles(paths as string[]); ctx.open(ids[0]); } catch (e) { ctx.toast(errText(e)); }
+    if (kind === "media") setStaged({ ...staged, media: [...staged.media, ...paths.filter(p => !staged.media.includes(p))] });
+    else setStaged({ ...staged, texts: [...staged.texts, ...paths.filter(p => !staged.texts.includes(p))] });
   };
+  const remove = (kind: "media" | "texts", p: string) => setStaged({ ...staged, [kind]: staged[kind].filter(x => x !== p) });
+  const { media, texts } = staged;
+  const paired = media.length === 1 && texts.length === 1;
+  const total = media.length + texts.length;
+  const plan = paired
+    ? "The transcript and recording become one meeting. Transcription is skipped (faster) and the audio is kept for playback" + (!ignore ? " and used to tell the speakers apart." : ".")
+    : total > 1 ? `Each file becomes its own meeting${media.length ? "; recordings are transcribed on this computer" : ""}${texts.length ? "; transcripts skip straight to the notes" : ""}. To combine a recording with its transcript, add one of each.`
+    : media.length ? `The recording will be transcribed on this computer${enhance ? " after cleaning up the audio" : ""}${!ignore ? ", then you'll be asked to name the speakers" : ""}, then summarized. Add its transcript too to skip transcription.`
+    : texts.length ? "The transcript will go straight to the notes. Add its recording too if you want playback."
+    : "";
+  const analyze = async () => {
+    setBusy(true);
+    try {
+      let ids: string[] = [];
+      if (paired) ids = await api.importTranscript(texts, media[0], people, ignore);
+      else {
+        if (media.length) ids = ids.concat(await api.importFiles(media, people, ignore, enhance));
+        if (texts.length) ids = ids.concat(await api.importTranscript(texts, undefined, people, ignore));
+      }
+      setStaged({ media: [], texts: [] });
+      if (ids[0]) ctx.open(ids[0]);
+      ctx.reload();
+    } catch (e) { ctx.toast(errText(e)); } finally { setBusy(false); }
+  };
+  const List = ({ kind, items }: { kind: "media" | "texts"; items: string[] }) => items.length ? <ul className="staged">
+    {items.map(p => <li key={p}><span title={p}>{name(p)}</span><button className="link" onClick={() => remove(kind, p)} title="Remove">✕</button></li>)}
+  </ul> : null;
   return <div className="page-pad narrow center">
-    <h1>Import Audio or Video</h1>
-    <p className="muted">MP3, WAV, M4A, AAC, FLAC, OGG, MP4 and MOV. Video is converted to audio on this computer. Import several files at once — each becomes a meeting and is transcribed in turn.</p>
-    <div className="dropbox"><div>Drag files anywhere onto this window</div><button className="primary big" onClick={pick}>Choose Files…</button></div>
+    <h1>Import</h1>
+    <p className="muted">Add a recording, its transcript, or both — then press Analyze.</p>
+    <div className="card">
+      <h3>Audio or video</h3>
+      <p className="muted">MP3, WAV, M4A, AAC, FLAC, OGG, MP4 and MOV. Video is converted to audio on this computer.</p>
+      <List kind="media" items={media} />
+      <button className={media.length ? "big" : "primary big"} onClick={() => pick("media")}>{media.length ? "Add Another…" : "Choose Audio or Video…"}</button>
+    </div>
+    <div className="card">
+      <h3>A finished transcript <span className="muted small">(optional)</span></h3>
+      <p className="muted">A text file (.txt) or subtitles (.srt, .vtt). Timestamps and speaker names
+        (like “[00:01:02] Sarah: …”, or Zoom, Teams and Otter exports) are kept. With a transcript, transcription is skipped.</p>
+      <List kind="texts" items={texts} />
+      <button className={texts.length ? "big" : "primary big"} onClick={() => pick("transcript")}>{texts.length ? "Add Another…" : "Choose Transcript…"}</button>
+    </div>
+    {total > 0 && <div className="card">
+      <p>{plan}</p>
+      {media.length > 0 && !paired && <AudioChoice on={enhance} setOn={setEnhance} />}
+      {media.length > 0 && <SpeakerChoice ignore={ignore} setIgnore={setIgnore} people={people} setPeople={setPeople} />}
+      <button className="primary big" disabled={busy} onClick={analyze}>{busy ? "Importing…" : "Analyze"}</button>
+      <button className="link" disabled={busy} onClick={() => setStaged({ media: [], texts: [] })} style={{ marginLeft: 12 }}>Clear</button>
+    </div>}
+    <p className="muted small">Tip: you can also drag files anywhere onto this window.</p>
   </div>;
 }

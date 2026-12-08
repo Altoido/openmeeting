@@ -12,7 +12,7 @@ pub fn subtitle(d: &Db, id: &str) -> String {
 }
 
 pub fn transcript_md(d: &Db, id: &str) -> String {
-    let ls = ai::lines(&d.segments(id), &d.speakers(id), 90.0);
+    let ls = ai::lines(&d.segments_for_notes(id), &d.speakers(id), 90.0);
     if ls.is_empty() { return "_No transcript yet._".into(); }
     ls.iter().map(|l| format!("**[{}]**{} {}", ai::stamp(l.start), l.speaker.as_ref().map(|s| format!(" **{s}:**")).unwrap_or_default(), l.text)).collect::<Vec<_>>().join("\n\n")
 }
@@ -61,7 +61,7 @@ fn ts(t: f64, vtt: bool) -> String {
 pub fn subtitles(d: &Db, id: &str, vtt: bool) -> String {
     let names = d.speakers(id);
     let mut out = if vtt { "WEBVTT\n\n".to_string() } else { String::new() };
-    for (i, s) in d.segments(id).iter().enumerate() {
+    for (i, s) in d.segments_for_notes(id).iter().enumerate() {
         let who = s.speaker.as_ref().map(|k| format!("{}: ", names.get(k).cloned().unwrap_or_else(|| ai::speaker_default_name(k)))).unwrap_or_default();
         if !vtt { out += &format!("{}\n", i + 1); }
         out += &format!("{} --> {}\n{who}{}\n\n", ts(s.start, vtt), ts(s.end.max(s.start + 0.5), vtt), s.text);

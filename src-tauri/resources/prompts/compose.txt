@@ -11,7 +11,8 @@ General rules:
 - Do not add a document title (it is added automatically) and do not repeat these rules in the document.
 - Base every statement on the extracted notes{{TRANSCRIPT_CLAUSE}}. Never invent people, decisions, tasks, owners, deadlines or facts.
 - If a section has no supporting content, write "None mentioned." under it.
-- For action items, show the owner and due date only when they appear in the notes; otherwise write "Owner: not specified" / "Due: not specified" only if the format asks for those fields. A due date is a date or deadline that was said in the meeting — never a [timestamp].
+- Decisions and action items in the notes were checked against the transcript: list exactly those, with the owners, due dates and priorities given there (null = not specified). Do not add decisions or tasks, and do not move a date, owner or priority from one item to another. If the format asks for those fields, write "Owner: not specified" / "Due: not specified" when missing. A due date is a date or deadline that was said in the meeting — never a [timestamp].
+- Describe what people meant at the strength they said it: an idea that was floated is a suggestion, not a plan; a passing remark is not a concern or a problem.
 - Include timestamps like [00:14:32] where the notes provide them and the format calls for them.
 
 EXTRACTED NOTES (JSON):

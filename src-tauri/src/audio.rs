@@ -38,6 +38,20 @@ pub struct Prepared { pub duration: f64, pub left_energy: Vec<f32>, pub right_en
 
 /// Decodes MP3, WAV, M4A/AAC, FLAC, OGG, MP4/MOV (audio track) and writes 16 kHz mono 16-bit WAV.
 /// For stereo two-source recordings, also measures left/right energy per 100 ms (Me vs Remote).
+/// Length in seconds from the file header, without decoding. None when the container doesn't say.
+pub fn probe_duration(input: &Path) -> Option<f64> {
+    let file = std::fs::File::open(input).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = input.extension().and_then(|e| e.to_str()) { hint.with_extension(ext); }
+    let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).ok()?;
+    let track = probed.format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some())?;
+    let p = &track.codec_params;
+    let n = p.n_frames?;
+    let secs = match p.time_base { Some(tb) => { let t = tb.calc_time(n); t.seconds as f64 + t.frac } None => n as f64 / p.sample_rate? as f64 };
+    (secs > 0.0).then_some(secs)
+}
+
 pub fn prepare(input: &Path, output: &Path, stereo_energy: bool, cancel: &dyn Fn() -> bool, mut progress: impl FnMut(f64)) -> Result<Prepared> {
     let file = std::fs::File::open(input)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -211,6 +225,7 @@ mod user_file_test {
     #[test]
     fn decode_user_file() {
         let Ok(p) = std::env::var("OMN_TEST_FILE") else { return };
+        eprintln!("probed {:?}", super::probe_duration(std::path::Path::new(&p)));
         let out = std::env::temp_dir().join("omn-user.wav");
         let r = super::prepare(std::path::Path::new(&p), &out, false, &|| false, |_| {});
         match r { Ok(x) => eprintln!("decoded {:.1}s", x.duration), Err(e) => eprintln!("error: {e}") }

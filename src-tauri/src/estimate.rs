@@ -36,3 +36,15 @@ pub fn summary_secs(audio_secs: f64) -> f64 {
 pub fn total_secs(audio_secs: f64, remaining_audio: f64, summarize: bool) -> f64 {
     remaining_audio / transcribe_speed() + if summarize { summary_secs(audio_secs) } else { 0.0 }
 }
+
+/// Telling voices apart (two passes when the number of people isn't known). Measured: 0.054× real
+/// time per pass on 2 threads; scales with threads.
+pub fn speakers_secs(audio_secs: f64) -> f64 {
+    audio_secs * 0.11 * (2.0 / crate::engines::threads() as f64).clamp(0.25, 1.0)
+}
+
+/// Audio clean-up (DPDFNet noise reduction dominates): measured ≈0.3× real time on 2 threads.
+pub fn enhance_secs(audio_secs: f64) -> f64 {
+    if !crate::enhance::available() { return audio_secs * 0.005; }
+    audio_secs * 0.3 * (2.0 / crate::engines::threads() as f64).clamp(0.25, 1.0)
+}

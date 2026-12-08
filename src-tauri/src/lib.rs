@@ -11,8 +11,15 @@ mod recorder;
 mod settings;
 mod sysinfo;
 mod updates;
+mod transcript_import;
 mod awake;
 mod estimate;
+mod diarize;
+mod enhance;
+mod names;
+mod voiceprint;
+mod recdate;
+mod review;
 
 use db::Db;
 use models::*;
@@ -67,10 +74,16 @@ fn meeting_delete(app: AppHandle, st: State<AppState>, id: String) {
     processor::cancel(&app, &st.proc_, &st.db, &id);
     st.db.lock().unwrap().delete_meeting(&id);
 }
+/// The user corrects a meeting's date (unix seconds).
+#[tauri::command]
+fn meeting_set_date(app: AppHandle, st: State<AppState>, id: String, at: f64) {
+    st.db.lock().unwrap().set_meeting_date(&id, at, "manual");
+    let _ = app.emit("meetings-changed", ());
+}
 #[tauri::command] fn search(st: State<AppState>, q: String) -> Vec<SearchHit> { st.db.lock().unwrap().search(&q, None, None, 300, false) }
 
 #[tauri::command]
-fn import_files(app: AppHandle, st: State<AppState>, files: Vec<String>) -> R<Vec<String>> {
+fn import_files(app: AppHandle, st: State<AppState>, files: Vec<String>, people: Option<i64>, ignore_speakers: Option<bool>, enhance: Option<bool>) -> R<Vec<String>> {
     let mut ids = vec![];
     for p in files {
         let src = PathBuf::from(&p);
@@ -78,13 +91,46 @@ fn import_files(app: AppHandle, st: State<AppState>, files: Vec<String>) -> R<Ve
         let ext = src.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_else(|| "audio".into());
         let dest = paths::meeting_folder(&id).join(format!("original.{ext}"));
         std::fs::copy(&src, &dest).map_err(|x| format!("{}: {x}", src.display()))?;
-        let created = std::fs::metadata(&src).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()).unwrap_or_else(db::now);
+        // the date it was recorded (inside the file, its name, or its file times), not today
+        let name = src.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        let (created, date_source) = recdate::detect(&src, &name, audio::probe_duration(&src).unwrap_or(0.0), db::now());
         let s = settings::get();
         let m = Meeting { id: id.clone(), title: src.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Imported audio".into()),
             created_at: created, audio_file: dest.file_name().unwrap().to_string_lossy().into(), original_file_name: src.file_name().map(|x| x.to_string_lossy().into()),
-            source: "imported".into(), status: "recorded".into(), language: s.language.clone(), template_id: s.default_template.clone(), ..Default::default() };
-        st.db.lock().unwrap().save_meeting(&m).map_err(e)?;
+            source: "imported".into(), status: "recorded".into(), language: s.language.clone(), template_id: s.default_template.clone(),
+            num_speakers: people.unwrap_or(0), speakers_state: settings::initial_speakers_state(ignore_speakers),
+            enhance_audio: settings::enhance_choice(enhance), ..Default::default() };
+        { let d = st.db.lock().unwrap(); d.save_meeting(&m).map_err(e)?; d.set_meeting_date(&id, created, date_source); }
         if s.auto_transcribe { processor::enqueue(app.clone(), st.proc_.clone(), st.db.clone(), id.clone(), Kind::Full); }
+        ids.push(id);
+    }
+    let _ = app.emit("meetings-changed", ());
+    Ok(ids)
+}
+
+/// Imports finished transcripts (.txt, .srt, .vtt), then summarizes them — no transcription.
+/// With `audio` (one transcript only), that recording is attached to the same meeting for playback.
+#[tauri::command]
+fn import_transcript(app: AppHandle, st: State<AppState>, files: Vec<String>, audio: Option<String>, people: Option<i64>, ignore_speakers: Option<bool>) -> R<Vec<String>> {
+    if audio.is_some() && files.len() != 1 { return Err("Pair one recording with one transcript.".into()); }
+    let mut ids = vec![];
+    for p in files {
+        let id = transcript_import::import_into(&st.db.lock().unwrap(), std::path::Path::new(&p), audio.as_deref().map(std::path::Path::new)).map_err(e)?;
+        let s = settings::get();
+        if st.db.lock().unwrap().meeting(&id).is_some() {
+            st.db.lock().unwrap().set_num_speakers(&id, people.unwrap_or(0));
+            if settings::initial_speakers_state(ignore_speakers) == "ignored" { st.db.lock().unwrap().set_speakers_state(&id, "ignored"); }
+        }
+        let m = st.db.lock().unwrap().meeting(&id);
+        if let Some(m) = m {
+            // A timed transcript without names, imported with its recording: tell the voices apart from the audio
+            // (no transcription needed), then ask for names. Otherwise go straight to the notes.
+            if m.speakers_state.is_empty() && !m.audio_file.is_empty() && diarize::available() {
+                processor::enqueue(app.clone(), st.proc_.clone(), st.db.clone(), id.clone(), Kind::Full);
+            } else if s.auto_summarize && settings::llm_path().is_some() {
+                processor::enqueue(app.clone(), st.proc_.clone(), st.db.clone(), id.clone(), Kind::Summarize(s.default_template.clone()));
+            }
+        }
         ids.push(id);
     }
     let _ = app.emit("meetings-changed", ());
@@ -94,11 +140,11 @@ fn import_files(app: AppHandle, st: State<AppState>, files: Vec<String>) -> R<Ve
 // ---------------------------------------------------------------- recording
 #[tauri::command] fn input_devices() -> Vec<String> { recorder::input_devices() }
 #[tauri::command]
-fn record_start(st: State<AppState>, title: String, source: String, device: Option<String>) -> R<String> {
+fn record_start(st: State<AppState>, title: String, source: String, device: Option<String>, people: Option<i64>, ignore_speakers: Option<bool>, enhance: Option<bool>) -> R<String> {
     let mut rec = st.rec.lock().unwrap();
     if rec.is_some() { return Err("A recording is already in progress.".into()); }
     let id = uuid::Uuid::new_v4().to_string();
-    *rec = Some(recorder::start(&id, &title, &source, device).map_err(e)?);
+    *rec = Some(recorder::start(&id, &title, &source, device, people.unwrap_or(0), ignore_speakers.unwrap_or(!settings::get().identify_speakers), settings::enhance_choice(enhance)).map_err(e)?);
     Ok(id)
 }
 #[tauri::command] fn record_status(st: State<AppState>) -> recorder::Status { st.rec.lock().unwrap().as_ref().map(|s| s.status()).unwrap_or_default() }
@@ -110,10 +156,12 @@ fn finalize_recording(app: &AppHandle, st: &AppState, folder: PathBuf, man: reco
     let s = settings::get();
     let m = Meeting { id: man.meeting_id.clone(), title: man.title.clone(), created_at: man.started_at, duration: dur, audio_file: "audio.wav".into(),
         source: "recording".into(), status: "recorded".into(), status_detail: if recovered { "Recovered after the app closed unexpectedly.".into() } else { String::new() },
-        language: s.language.clone(), template_id: s.default_template.clone(), stereo_sources: man.channels == 2, user_notes: notes, ..Default::default() };
+        language: s.language.clone(), template_id: s.default_template.clone(), stereo_sources: man.channels == 2, user_notes: notes, num_speakers: man.people,
+        speakers_state: if man.ignore_speakers { "ignored".into() } else { String::new() }, enhance_audio: man.enhance, ..Default::default() };
     {
         let d = st.db.lock().unwrap();
         d.save_meeting(&m).map_err(e)?;
+        d.set_meeting_date(&m.id, m.created_at, "recorded");
         for (t, l) in highlights { d.add_highlight(&m.id, t, &l); }
     }
     if s.auto_transcribe && !recovered { processor::enqueue(app.clone(), st.proc_.clone(), st.db.clone(), m.id.clone(), Kind::Full); }
@@ -134,18 +182,132 @@ fn process(app: AppHandle, st: State<AppState>, id: String, kind: String, templa
     let k = match kind.as_str() { "transcribe" => {
         // Re-transcribe from the beginning, then rebuild the summary and TL;DR from the new transcript.
         let maybe = st.db.lock().unwrap().meeting(&id);
-        if let Some(mut m) = maybe { m.transcribed_until = 0.0; let _ = st.db.lock().unwrap().save_meeting(&m); }
+        if let Some(mut m) = maybe { m.transcribed_until = 0.0; m.speakers_state = String::new(); let _ = st.db.lock().unwrap().save_meeting(&m); }
         Kind::Full }
         "summarize" => Kind::Summarize(template_id.unwrap_or_else(|| "general".into())), _ => Kind::Full };
     processor::enqueue(app, st.proc_.clone(), st.db.clone(), id, k);
 }
+/// The naming step: merges ("same person as"), names, then the notes are written with those names.
+#[tauri::command]
+fn speakers_confirm(app: AppHandle, st: State<AppState>, meeting_id: String, names: HashMap<String, String>, merges: HashMap<String, String>, skipped: bool, remember: Option<bool>) -> R<()> {
+    let template = {
+        let d = st.db.lock().unwrap();
+        let m = d.meeting(&meeting_id).ok_or("Meeting not found")?;
+        // the voice library learns what each named person sounds like
+        if !skipped && remember.unwrap_or(true) {
+            for (name, p, s) in voiceprint::named_prints(&d.speaker_prints(&meeting_id), &names, &merges) { d.enroll_voice(&meeting_id, &name, &p, s); }
+        }
+        for (from, to) in &merges { if from != to { d.merge_speaker(&meeting_id, from, to); } }
+        for (k, n) in &names { let n = n.trim(); if !n.is_empty() && !merges.contains_key(k) { d.set_speaker(&meeting_id, k, n); } }
+        d.reindex_segments(&meeting_id);
+        d.set_speakers_state(&meeting_id, if skipped { "skipped" } else { "named" });
+        d.set_status(&meeting_id, "transcribed", "", 1.0);
+        m.template_id
+    };
+    if settings::get().auto_summarize && settings::llm_path().is_some() || !st.db.lock().unwrap().summaries(&meeting_id).is_empty() && settings::llm_path().is_some() {
+        processor::enqueue(app.clone(), st.proc_.clone(), st.db.clone(), meeting_id, Kind::Summarize(template));
+    }
+    let _ = app.emit("meetings-changed", ());
+    Ok(())
+}
+/// People recognized from the voice library in a meeting waiting for names: (key, name or "=other key", score).
+#[tauri::command]
+fn speaker_recognized(st: State<AppState>, meeting_id: String) -> Vec<(String, String, f32)> {
+    let d = st.db.lock().unwrap();
+    voiceprint::recognized(&d.speaker_prints(&meeting_id), &d.voices())
+}
+#[tauri::command] fn voices_list(st: State<AppState>) -> Vec<models::Voice> { st.db.lock().unwrap().voices() }
+#[tauri::command] fn voice_delete(st: State<AppState>, name: String) { st.db.lock().unwrap().delete_voice(&name) }
+#[tauri::command] fn voice_rename(st: State<AppState>, from: String, to: String) -> R<()> { st.db.lock().unwrap().rename_voice(&from, &to).map_err(e) }
+/// Teaches the voice library from meetings named before it existed. Returns how many people it learned.
+#[tauri::command]
+async fn voices_learn(st: State<'_, AppState>) -> R<usize> {
+    let db = st.db.clone();
+    if !voiceprint::available() { return Err("The voice-print helper is missing from this build.".into()); }
+    let todo: Vec<models::Meeting> = db.lock().unwrap().meetings().into_iter()
+        .filter(|m| m.speakers_state == "named" && !m.audio_file.is_empty()).collect();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let mut learned = 0;
+    for m in todo {
+        let (names, prints_known, samples, segs) = { let d = db.lock().unwrap(); (d.speakers(&m.id), d.speaker_prints(&m.id), d.speaker_samples(&m.id), d.segments(&m.id)) };
+        if names.is_empty() { continue; }
+        // meetings with voice prints were named with the library already there (learned when named)
+        if !prints_known.is_empty() { continue; }
+        let mut prints: HashMap<String, (Vec<f32>, f64)> = prints_known;
+        {
+            // clean clips from the naming step, else each person's longest lines (up to a minute)
+            let mut clips: Vec<(String, f64, f64)> = samples.iter().map(|s| (s.key.clone(), s.start, s.end)).collect();
+            if clips.is_empty() {
+                let mut by: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+                for s in &segs { if let Some(k) = &s.speaker { if s.end - s.start >= 2.0 { by.entry(k.clone()).or_default().push((s.start, s.end)); } } }
+                for (k, mut v) in by { v.sort_by(|a, b| (b.1 - b.0).partial_cmp(&(a.1 - a.0)).unwrap()); let mut t = 0.0;
+                    for (a, b) in v { if t >= 60.0 { break; } let e = b.min(a + 8.0); clips.push((k.clone(), a, e)); t += e - a; } }
+            }
+            if clips.is_empty() { continue; }
+            let audio = paths::meeting_folder(&m.id).join(&m.audio_file);
+            if !audio.is_file() { continue; }
+            let wav = paths::cache().join(format!("learn-{}.wav", m.id));
+            let (a2, w2) = (audio.clone(), wav.clone());
+            if tokio::task::spawn_blocking(move || audio::prepare(&a2, &w2, false, &|| false, |_| {})).await.map_err(e)?.is_err() { continue; }
+            let mut secs: HashMap<String, f64> = HashMap::new();
+            for (k, a, b) in &clips { *secs.entry(k.clone()).or_default() += b - a; }
+            let p = voiceprint::prints(&wav, &clips, &rx).await;
+            let _ = std::fs::remove_file(&wav);
+            let Ok(p) = p else { continue };
+            prints = p.into_iter().map(|(k, v)| { let s = secs.get(&k).copied().unwrap_or(0.0); (k, (v, s)) }).collect();
+            db.lock().unwrap().set_speaker_prints(&m.id, &prints.iter().map(|(k, (v, s))| (k.clone(), v.clone(), *s)).collect::<Vec<_>>());
+        }
+        for (name, p, s) in voiceprint::named_prints(&prints, &names, &HashMap::new()) { db.lock().unwrap().enroll_voice(&m.id, &name, &p, s); learned += 1; }
+    }
+    Ok(learned)
+}
+/// "Just the information" on/off for one meeting. Optionally rewrites the notes to match.
+#[tauri::command]
+fn speakers_mode(app: AppHandle, st: State<AppState>, meeting_id: String, ignore: bool, rewrite: bool) -> R<()> {
+    let (template, was_naming) = {
+        let d = st.db.lock().unwrap();
+        let m = d.meeting(&meeting_id).ok_or("Meeting not found")?;
+        let state = if ignore { "ignored" } else if d.segments(&meeting_id).iter().any(|s| s.speaker.is_some()) { "named" } else { "" };
+        d.set_speakers_state(&meeting_id, state);
+        if m.status == "naming" { d.set_status(&meeting_id, "transcribed", "", 1.0); }
+        (m.template_id, m.status == "naming")
+    };
+    if settings::llm_path().is_some() && (rewrite || (was_naming && settings::get().auto_summarize)) {
+        processor::enqueue(app.clone(), st.proc_.clone(), st.db.clone(), meeting_id, Kind::Summarize(template));
+    }
+    let _ = app.emit("meetings-changed", ());
+    Ok(())
+}
+/// Run speaker identification again, optionally with the number of people (0 = detect).
+#[tauri::command]
+fn speakers_redetect(app: AppHandle, st: State<AppState>, meeting_id: String, people: i64) -> R<()> {
+    if !diarize::available() { return Err("Speaker identification isn't available in this copy of the app.".into()); }
+    st.db.lock().unwrap().set_num_speakers(&meeting_id, people.max(0));
+    processor::enqueue(app, st.proc_.clone(), st.db.clone(), meeting_id, Kind::Speakers);
+    Ok(())
+}
+/// Names people said about themselves ("I'm Sarah", "my name is…"), per voice, for the naming step.
+#[tauri::command]
+fn speaker_suggestions(st: State<AppState>, meeting_id: String) -> names::Suggestions {
+    let segs: Vec<(f64, Option<String>, String)> = st.db.lock().unwrap().segments(&meeting_id).into_iter().map(|s| (s.start, s.speaker, s.text)).collect();
+    names::suggest(&segs)
+}
+/// Clean one-voice moments per speaker for the naming step (empty for older meetings).
+#[tauri::command] fn speaker_samples(st: State<AppState>, meeting_id: String) -> Vec<diarize::Sample> { st.db.lock().unwrap().speaker_samples(&meeting_id) }
+/// Voices that sound alike: (a, b, similarity 0–1).
+#[tauri::command] fn speaker_similar(st: State<AppState>, meeting_id: String) -> Vec<(String, String, f64)> { st.db.lock().unwrap().speaker_similar(&meeting_id) }
+#[tauri::command] fn known_speaker_names(st: State<AppState>) -> Vec<String> { st.db.lock().unwrap().known_speaker_names() }
+#[tauri::command] fn speakers_available() -> bool { diarize::available() }
 #[tauri::command] fn process_cancel(app: AppHandle, st: State<AppState>, id: String) { processor::cancel(&app, &st.proc_, &st.db, &id) }
 #[tauri::command]
 fn estimate(st: State<AppState>, id: String) -> R<Value> {
     let m = st.db.lock().unwrap().meeting(&id).ok_or("Meeting not found")?;
     let remaining = (m.duration - m.transcribed_until).max(0.0);
     let summarize = settings::get().auto_summarize && settings::llm_path().is_some();
-    Ok(json!({ "seconds": estimate::total_secs(m.duration, remaining, summarize), "awake": cfg!(any(windows, target_os = "macos")) }))
+    let speakers = settings::get().identify_speakers && m.speakers_state.is_empty() && diarize::available();
+    let secs = estimate::total_secs(m.duration, remaining, summarize) + if speakers { estimate::speakers_secs(m.duration) } else { 0.0 }
+        + if settings::enhance_for(&m) && remaining > 0.0 { estimate::enhance_secs(m.duration) } else { 0.0 };
+    Ok(json!({ "seconds": secs, "awake": cfg!(any(windows, target_os = "macos")), "speakers": speakers }))
 }
 #[tauri::command] fn progress_get(st: State<AppState>) -> processor::Progress { st.proc_.snapshot() }
 
@@ -196,7 +358,7 @@ async fn mindmap_generate(st: State<'_, AppState>, id: String) -> R<Value> {
     let model = llm()?;
     let material = {
         let d = st.db.lock().unwrap();
-        d.summaries(&id).first().map(|s| s.markdown.clone()).unwrap_or_else(|| ai::render(&ai::lines(&d.segments(&id), &d.speakers(&id), 45.0)))
+        d.summaries(&id).first().map(|s| s.markdown.clone()).unwrap_or_else(|| ai::render(&ai::lines(&d.segments_for_notes(&id), &d.speakers(&id), 45.0)))
     };
     let material: String = material.chars().take(18_000).collect();
     let node = ai::mindmap(&model, &material).await.map_err(e)?;
@@ -313,6 +475,9 @@ async fn check_update(app: AppHandle, manual: bool) -> R<Option<updates::Update>
 pub fn run() {
     let database = Db::open(&paths::database()).expect("could not open the meeting database");
     database.mark_interrupted();
+    // older imports showed the day they were added; give them the day they were recorded (once)
+    let n = recdate::fix_older(&database);
+    if n > 0 { paths::log(&format!("dates: {n} older meeting(s) now show the day they were recorded")); }
     let state = AppState { db: Arc::new(Mutex::new(database)), proc_: Arc::new(Processor::new()), rec: Mutex::new(None),
                            ask_cancel: Mutex::new(None), downloads: Mutex::new(HashMap::new()) };
     tauri::Builder::default()
@@ -323,6 +488,10 @@ pub fn run() {
             if let Ok(dir) = app.path().resource_dir() {
                 let p = dir.join("prompts");
                 if p.join("system.txt").is_file() { let _ = ai::PROMPTS_DIR.set(p); }
+                let sm = dir.join("speaker-models");
+                if sm.join("embedding.onnx").is_file() { let _ = diarize::MODELS_DIR.set(sm); }
+                let am = dir.join("audio-models");
+                if am.join("denoiser.onnx").is_file() { let _ = enhance::MODELS_DIR.set(am); }
             }
             // Recover recordings left unfinished by a crash or forced quit.
             let handle = app.handle().clone();
@@ -341,9 +510,9 @@ pub fn run() {
             tauri::async_runtime::block_on(async { engines::LLAMA.lock().await.stop(); });
         })
         .invoke_handler(tauri::generate_handler![
-            system_info, settings_get, settings_set, meetings_list, meeting_detail, meeting_save, meeting_delete, search, import_files,
+            system_info, settings_get, settings_set, meetings_list, meeting_detail, meeting_save, meeting_set_date, meeting_delete, search, import_files, import_transcript,
             input_devices, record_start, record_status, record_pause, record_stop, process, process_cancel, progress_get,
-            segment_update, speaker_set, highlight_add, highlight_delete, summary_update, tldr_save, action_save, action_delete, actions_all,
+            segment_update, speaker_set, speakers_confirm, speakers_redetect, speakers_mode, speaker_suggestions, speaker_samples, speaker_similar, speaker_recognized, voices_list, voice_delete, voice_rename, voices_learn, known_speaker_names, speakers_available, highlight_add, highlight_delete, summary_update, tldr_save, action_save, action_delete, actions_all,
             templates_list, custom_templates, template_save, template_delete, collection_save, collection_delete,
             ask, ask_cancel, chat_get, chat_clear, mindmap_generate, tldr_generate, export_file, export_markdown, export_text, export_audio, peaks,
             print_page, write_base64, check_update, app_version, estimate, models_state, model_download, model_cancel, model_delete, model_import, llm_test

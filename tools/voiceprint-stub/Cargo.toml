@@ -1,0 +1,6 @@
+[package]
+name = "voiceprint"
+version = "1.0.0"
+edition = "2021"
+description = "Fallback used only if the real voice-print helper can't be built: the app then keeps voices as found."
+license = "MIT"

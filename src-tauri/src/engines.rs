@@ -25,7 +25,7 @@ pub fn engine_path(name: &str) -> Option<PathBuf> {
     c.into_iter().find(|p| p.is_file())
 }
 
-fn no_window(cmd: &mut Command) {
+pub(crate) fn no_window(cmd: &mut Command) {
     #[cfg(windows)]
     { cmd.creation_flags(0x0800_0000); } // CREATE_NO_WINDOW: don't flash a console
     let _ = cmd;
@@ -116,6 +116,7 @@ pub static LLAMA: Lazy<Mutex<Llama>> = Lazy::new(|| Mutex::new(Llama { child: No
 static HTTP: Lazy<reqwest::Client> = Lazy::new(|| reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(4 * 3600)).build().unwrap());
 
 pub fn context_for(model: &Path) -> usize {
+    if let Some(c) = std::env::var("OMN_TEST_CTX").ok().and_then(|v| v.parse().ok()) { return c; }
     let name = model.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let gb = crate::sysinfo::memory_gb();
     if let Some(spec) = crate::modelmgr::catalog().into_iter().find(|s| s.file_name == name && s.kind == "llm") {
@@ -189,6 +190,11 @@ fn body(messages: &[(String, String)], max_tokens: usize, temperature: f64, sche
 }
 
 pub async fn complete(model: &Path, messages: &[(String, String)], max_tokens: usize, temperature: f64, schema: Option<&Value>) -> Result<String> {
+    Ok(complete_ex(model, messages, max_tokens, temperature, schema).await?.0)
+}
+
+/// Like `complete`, but also reports whether the answer was cut off by the length limit.
+pub async fn complete_ex(model: &Path, messages: &[(String, String)], max_tokens: usize, temperature: f64, schema: Option<&Value>) -> Result<(String, bool)> {
     let (port, key, _) = ensure_llama(model).await?;
     let r = HTTP.post(format!("http://127.0.0.1:{port}/v1/chat/completions")).bearer_auth(&key)
         .json(&body(messages, max_tokens, temperature, schema, false)).send().await?;
@@ -196,7 +202,8 @@ pub async fn complete(model: &Path, messages: &[(String, String)], max_tokens: u
     let v: Value = r.json().await?;
     if !status.is_success() { bail!("The local AI model returned an error: {}", v["error"]["message"].as_str().unwrap_or("unknown")); }
     LLAMA.lock().await.last_used = Instant::now();
-    Ok(crate::ai::strip_think(v["choices"][0]["message"]["content"].as_str().unwrap_or("")))
+    let cut = v["choices"][0]["finish_reason"].as_str() == Some("length");
+    Ok((crate::ai::strip_think(v["choices"][0]["message"]["content"].as_str().unwrap_or("")), cut))
 }
 
 pub async fn stream(model: &Path, messages: &[(String, String)], max_tokens: usize, cancel: &tokio::sync::watch::Receiver<bool>,

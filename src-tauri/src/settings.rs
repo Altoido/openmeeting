@@ -25,13 +25,19 @@ pub struct Settings {
     pub skipped_version: String,
     /// learned transcription speed per Whisper model (audio seconds per second)
     pub speeds: std::collections::HashMap<String, f64>,
+    /// default for new meetings: tell voices apart and ask for names (true) or ignore speakers (false)
+    pub identify_speakers: bool,
+    /// clean up the audio (noise reduction, speech EQ, level) before transcribing
+    pub enhance_audio: bool,
+    /// "About your team": people, roles and terms — used to spell names in transcripts and to read meetings
+    pub team_context: String,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self { whisper_model: String::new(), llm_model: String::new(), use_vad: true, language: "auto".into(), auto_transcribe: true,
                auto_summarize: true, auto_title: true, default_template: "general".into(), recording_source: "microphone".into(),
                input_device: String::new(), llm_idle_minutes: 10, setup_completed: false, consent_dismissed: false,
-               check_updates: true, last_update_check: 0.0, skipped_version: String::new(), speeds: Default::default() }
+               check_updates: true, last_update_check: 0.0, skipped_version: String::new(), speeds: Default::default(), identify_speakers: true, enhance_audio: true, team_context: String::new() }
     }
 }
 
@@ -54,3 +60,13 @@ fn pick(kind: &str, selected: &str) -> Option<PathBuf> {
 pub fn whisper_path() -> Option<PathBuf> { pick("whisper", &get().whisper_model) }
 pub fn llm_path() -> Option<PathBuf> { pick("llm", &get().llm_model) }
 pub fn vad_path() -> Option<PathBuf> { if get().use_vad { crate::modelmgr::installed("vad").into_iter().next() } else { None } }
+
+/// Per-meeting clean-up choice from the Record/Import screens (None = follow Settings).
+pub fn enhance_choice(on: Option<bool>) -> i64 { match on { Some(true) => 1, Some(false) => 2, None => 0 } }
+/// Whether this meeting's audio is cleaned up before transcribing.
+pub fn enhance_for(m: &crate::models::Meeting) -> bool { match m.enhance_audio { 1 => true, 2 => false, _ => get().enhance_audio } }
+
+/// Speaker state for a new meeting: "ignored" when the user chose "just the information".
+pub fn initial_speakers_state(ignore: Option<bool>) -> String {
+    if ignore.unwrap_or(!get().identify_speakers) { "ignored".into() } else { String::new() }
+}

@@ -2,6 +2,7 @@
 use crate::models::*;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::HashMap;
 use std::path::Path;
 
 pub struct Db { pub conn: Connection }
@@ -49,6 +50,55 @@ impl Db {
             PRAGMA user_version = 2;
             "#)?;
         }
+        let v: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v < 3 {
+            // speaker identification: how many people (0 = unknown) and where naming stands
+            self.conn.execute_batch("ALTER TABLE meetings ADD COLUMN num_speakers INTEGER DEFAULT 0;
+                ALTER TABLE meetings ADD COLUMN speakers_state TEXT DEFAULT '';
+                PRAGMA user_version = 3;")?;
+        }
+        let v: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v < 4 {
+            self.conn.execute_batch("ALTER TABLE meetings ADD COLUMN enhance_audio INTEGER DEFAULT 0; PRAGMA user_version = 4;")?;
+        }
+        let v: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v < 5 {
+            // clean one-voice moments per speaker, played in the naming step
+            self.conn.execute_batch("CREATE TABLE IF NOT EXISTS speaker_samples(meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                key TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL NOT NULL, text TEXT NOT NULL);
+                PRAGMA user_version = 5;")?;
+        }
+        let v: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v < 6 {
+            // voices that sound alike (voice-print similarity), offered as "same person?" in the naming step
+            self.conn.execute_batch("CREATE TABLE IF NOT EXISTS speaker_similar(meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                a TEXT NOT NULL, b TEXT NOT NULL, score REAL NOT NULL);
+                PRAGMA user_version = 6;")?;
+        }
+        let v: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v < 7 {
+            // meeting date = when it was recorded; imported_at keeps when it was added
+            self.conn.execute_batch("ALTER TABLE meetings ADD COLUMN date_source TEXT DEFAULT '';
+                ALTER TABLE meetings ADD COLUMN imported_at REAL;
+                UPDATE meetings SET date_source='recorded' WHERE source='recording';
+                PRAGMA user_version = 7;")?;
+        }
+        let v: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v < 8 {
+            // what the meeting was for (user's words), given to the AI with the transcript
+            self.conn.execute_batch("ALTER TABLE meetings ADD COLUMN context TEXT DEFAULT ''; PRAGMA user_version = 8;")?;
+        }
+        let v: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v < 9 {
+            // voice library: people the user named, recognized again in later meetings
+            self.conn.execute_batch("CREATE TABLE IF NOT EXISTS voice_library(name TEXT PRIMARY KEY COLLATE NOCASE, print TEXT NOT NULL,
+                    meetings INTEGER DEFAULT 1, seconds REAL DEFAULT 0, updated_at REAL);
+                CREATE TABLE IF NOT EXISTS speaker_prints(meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE, key TEXT NOT NULL,
+                    print TEXT NOT NULL, seconds REAL DEFAULT 0, PRIMARY KEY(meeting_id, key));
+                PRAGMA user_version = 9;")?;
+        }
+        // which meeting taught which voice (so naming a meeting again doesn't count it twice)
+        self.conn.execute_batch("CREATE TABLE IF NOT EXISTS voice_learned(meeting_id TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY(meeting_id, name));")?;
         Ok(())
     }
 
@@ -61,6 +111,10 @@ impl Db {
             collection_id: r.get("collection_id")?, is_favorite: r.get::<_, i64>("is_favorite")? != 0, is_archived: r.get::<_, i64>("is_archived")? != 0,
             user_notes: r.get("user_notes")?, template_id: r.get("template_id")?, stereo_sources: r.get::<_, i64>("stereo_sources")? != 0,
             transcribed_until: r.get("transcribed_until")?, title_user_set: r.get::<_, i64>("title_user_set")? != 0, tags: vec![],
+            num_speakers: r.get::<_, Option<i64>>("num_speakers")?.unwrap_or(0), speakers_state: r.get::<_, Option<String>>("speakers_state")?.unwrap_or_default(),
+            enhance_audio: r.get::<_, Option<i64>>("enhance_audio")?.unwrap_or(0),
+            date_source: r.get::<_, Option<String>>("date_source")?.unwrap_or_default(),
+            context: r.get::<_, Option<String>>("context")?.unwrap_or_default(),
         })
     }
 
@@ -82,17 +136,83 @@ impl Db {
         Some(m)
     }
 
+    /// Sets a meeting's date (and where it came from). The first change keeps the original add time in
+    /// imported_at; an app-written date at the end of the title ("— December 7") follows the new date.
+    pub fn set_meeting_date(&self, id: &str, at: f64, source: &str) {
+        let Some(m) = self.meeting(id) else { return };
+        if (m.created_at - at).abs() >= 1.0 {
+            let _ = self.conn.execute("UPDATE meetings SET imported_at=COALESCE(imported_at, created_at), created_at=?2 WHERE id=?1", params![id, at]);
+            if !m.title_user_set { if let Some(t) = crate::recdate::retitle(&m.title, m.created_at, at) { let _ = self.conn.execute("UPDATE meetings SET title=? WHERE id=?", params![t, id]); } }
+        }
+        let _ = self.conn.execute("UPDATE meetings SET date_source=? WHERE id=?", params![source, id]);
+    }
+
+    // ---------- voice library ----------
+    pub fn voices(&self) -> Vec<crate::models::Voice> {
+        let mut st = self.conn.prepare("SELECT name, print, meetings, seconds, updated_at FROM voice_library ORDER BY name").unwrap();
+        st.query_map([], |r| Ok(crate::models::Voice { name: r.get(0)?, print: crate::voiceprint::from_text(&r.get::<_, String>(1)?),
+            meetings: r.get(2)?, seconds: r.get(3)?, updated_at: r.get::<_, Option<f64>>(4)?.unwrap_or(0.0) }))
+            .map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+    /// Adds what a named voice sounded like in one meeting. A person already in the library is updated with
+    /// a running average (recent meetings count, but one odd meeting can't replace the voice).
+    pub fn enroll_voice(&self, meeting_id: &str, name: &str, print: &[f32], seconds: f64) {
+        let name = name.trim();
+        if name.is_empty() || print.is_empty() { return; }
+        let seen: bool = self.conn.query_row("SELECT COUNT(*) FROM voice_learned WHERE meeting_id=? AND name=?", params![meeting_id, name], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0;
+        if seen { return; }
+        let _ = self.conn.execute("INSERT OR IGNORE INTO voice_learned(meeting_id, name) VALUES(?,?)", params![meeting_id, name]);
+        let old = self.voices().into_iter().find(|v| v.name.eq_ignore_ascii_case(name));
+        let (p, n, secs) = match old {
+            Some(v) if v.print.len() == print.len() => {
+                let w_old = (v.meetings.min(5)) as f32; // the newest meeting weighs at least 1/6
+                let mut p: Vec<f32> = v.print.iter().zip(print).map(|(a, b)| a * w_old + b).collect();
+                let l = p.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9); p.iter_mut().for_each(|x| *x /= l);
+                (p, v.meetings + 1, v.seconds + seconds)
+            }
+            _ => (print.to_vec(), 1, seconds),
+        };
+        let _ = self.conn.execute("INSERT INTO voice_library(name, print, meetings, seconds, updated_at) VALUES(?1,?2,?3,?4,?5)
+            ON CONFLICT(name) DO UPDATE SET print=?2, meetings=?3, seconds=?4, updated_at=?5", params![name, crate::voiceprint::to_text(&p), n, secs, now()]);
+    }
+    pub fn delete_voice(&self, name: &str) {
+        let _ = self.conn.execute("DELETE FROM voice_library WHERE name=?", [name]);
+        let _ = self.conn.execute("DELETE FROM voice_learned WHERE name=?", [name]);
+    }
+    pub fn rename_voice(&self, from: &str, to: &str) -> Result<()> {
+        if self.voices().iter().any(|v| v.name.eq_ignore_ascii_case(to.trim()) && !v.name.eq_ignore_ascii_case(from)) {
+            return Err(anyhow::anyhow!("There is already a voice called {}.", to.trim()));
+        }
+        self.conn.execute("UPDATE voice_library SET name=? WHERE name=?", params![to.trim(), from])?;
+        self.conn.execute("UPDATE voice_learned SET name=? WHERE name=?", params![to.trim(), from])?;
+        Ok(())
+    }
+    pub fn set_speaker_prints(&self, mid: &str, prints: &[(String, Vec<f32>, f64)]) {
+        let _ = self.conn.execute("DELETE FROM speaker_prints WHERE meeting_id=?", [mid]);
+        for (k, p, s) in prints {
+            let _ = self.conn.execute("INSERT OR REPLACE INTO speaker_prints(meeting_id, key, print, seconds) VALUES(?,?,?,?)", params![mid, k, crate::voiceprint::to_text(p), s]);
+        }
+    }
+    pub fn speaker_prints(&self, mid: &str) -> HashMap<String, (Vec<f32>, f64)> {
+        let mut st = self.conn.prepare_cached("SELECT key, print, seconds FROM speaker_prints WHERE meeting_id=?").unwrap();
+        st.query_map([mid], |r| Ok((r.get::<_, String>(0)?, (crate::voiceprint::from_text(&r.get::<_, String>(1)?), r.get::<_, f64>(2)?))))
+            .map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Older meetings whose date was never checked (added before dates came from the recording).
+    pub fn undated_meetings(&self) -> Vec<Meeting> { self.meetings().into_iter().filter(|m| m.date_source.is_empty()).collect() }
+
     pub fn save_meeting(&self, m: &Meeting) -> Result<()> {
         self.conn.execute(
             "INSERT INTO meetings(id,title,created_at,duration,audio_file,original_file_name,source,status,status_detail,progress,language,
-               collection_id,is_favorite,is_archived,user_notes,template_id,stereo_sources,transcribed_until,title_user_set)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+               collection_id,is_favorite,is_archived,user_notes,template_id,stereo_sources,transcribed_until,title_user_set,num_speakers,speakers_state,enhance_audio,context)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
              ON CONFLICT(id) DO UPDATE SET title=?2,created_at=?3,duration=?4,audio_file=?5,original_file_name=?6,source=?7,status=?8,
                status_detail=?9,progress=?10,language=?11,collection_id=?12,is_favorite=?13,is_archived=?14,user_notes=?15,template_id=?16,
-               stereo_sources=?17,transcribed_until=?18,title_user_set=?19",
+               stereo_sources=?17,transcribed_until=?18,title_user_set=?19,num_speakers=?20,speakers_state=?21,enhance_audio=?22,context=?23",
             params![m.id, m.title, m.created_at, m.duration, m.audio_file, m.original_file_name, m.source, m.status, m.status_detail,
                     m.progress, m.language, m.collection_id, m.is_favorite, m.is_archived, m.user_notes, m.template_id,
-                    m.stereo_sources, m.transcribed_until, m.title_user_set])?;
+                    m.stereo_sources, m.transcribed_until, m.title_user_set, m.num_speakers, m.speakers_state, m.enhance_audio, m.context])?;
         self.conn.execute("DELETE FROM tags WHERE meeting_id=?", [&m.id])?;
         for t in &m.tags {
             let t = t.trim();
@@ -127,6 +247,13 @@ impl Db {
             text: r.get("text")?, original_text: r.get("original_text")?, speaker: r.get("speaker")? }))
             .map(|it| it.flatten().collect()).unwrap_or_default()
     }
+    /// The transcript as the AI and exports see it: without speaker labels when the meeting ignores speakers.
+    pub fn segments_for_notes(&self, id: &str) -> Vec<Segment> {
+        let ignore = self.meeting(id).map(|m| m.speakers_state == "ignored").unwrap_or(false);
+        let mut v = self.segments(id);
+        if ignore { for s in v.iter_mut() { s.speaker = None; } }
+        v
+    }
     pub fn clear_segments_from(&self, id: &str, t: f64) {
         let _ = self.conn.execute("DELETE FROM segments WHERE meeting_id=? AND start_time>=?", params![id, t]);
     }
@@ -148,6 +275,50 @@ impl Db {
     pub fn speakers(&self, id: &str) -> std::collections::HashMap<String, String> {
         let mut st = self.conn.prepare_cached("SELECT key,name FROM speakers WHERE meeting_id=?").unwrap();
         st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+    /// Replaces the whole transcript (used after speakers are identified and lines split).
+    pub fn replace_segments(&self, id: &str, segs: &[(f64, f64, String, Option<String>)]) -> Result<()> {
+        self.conn.execute("DELETE FROM segments WHERE meeting_id=?", [id])?;
+        self.append_segments(id, segs)
+    }
+    pub fn set_speakers_state(&self, id: &str, state: &str) {
+        let _ = self.conn.execute("UPDATE meetings SET speakers_state=? WHERE id=?", params![state, id]);
+    }
+    pub fn set_num_speakers(&self, id: &str, n: i64) {
+        let _ = self.conn.execute("UPDATE meetings SET num_speakers=? WHERE id=?", params![n, id]);
+    }
+    pub fn clear_speakers(&self, id: &str) {
+        let _ = self.conn.execute("DELETE FROM speakers WHERE meeting_id=?", [id]);
+    }
+    pub fn set_speaker_samples(&self, id: &str, samples: &[crate::diarize::Sample]) {
+        let _ = self.conn.execute("DELETE FROM speaker_samples WHERE meeting_id=?", [id]);
+        for s in samples {
+            let _ = self.conn.execute("INSERT INTO speaker_samples VALUES(?,?,?,?,?)", params![id, s.key, s.start, s.end, s.text]);
+        }
+    }
+    pub fn set_speaker_similar(&self, id: &str, pairs: &[(String, String, f32)]) {
+        let _ = self.conn.execute("DELETE FROM speaker_similar WHERE meeting_id=?", [id]);
+        for (a, b, s) in pairs { let _ = self.conn.execute("INSERT INTO speaker_similar VALUES(?,?,?,?)", params![id, a, b, *s as f64]); }
+    }
+    pub fn speaker_similar(&self, id: &str) -> Vec<(String, String, f64)> {
+        let mut st = self.conn.prepare_cached("SELECT a,b,score FROM speaker_similar WHERE meeting_id=? ORDER BY score DESC").unwrap();
+        st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+    pub fn speaker_samples(&self, id: &str) -> Vec<crate::diarize::Sample> {
+        let mut st = self.conn.prepare_cached("SELECT key,start_time,end_time,text FROM speaker_samples WHERE meeting_id=? ORDER BY start_time").unwrap();
+        st.query_map([id], |r| Ok(crate::diarize::Sample { key: r.get(0)?, start: r.get(1)?, end: r.get(2)?, text: r.get(3)? }))
+            .map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+    /// Folds speaker `from` into `to` (the naming step's "same person as…").
+    pub fn merge_speaker(&self, id: &str, from: &str, to: &str) {
+        let _ = self.conn.execute("UPDATE segments SET speaker=? WHERE meeting_id=? AND speaker=?", params![to, id, from]);
+        let _ = self.conn.execute("DELETE FROM speakers WHERE meeting_id=? AND key=?", params![id, from]);
+        let _ = self.conn.execute("UPDATE speaker_samples SET key=? WHERE meeting_id=? AND key=?", params![to, id, from]);
+    }
+    /// Names used in other meetings, most frequent first — offered while naming.
+    pub fn known_speaker_names(&self) -> Vec<String> {
+        let mut st = self.conn.prepare("SELECT name, COUNT(*) c FROM speakers WHERE name NOT LIKE 'Speaker %' AND name NOT IN ('Me','Remote participants') GROUP BY name ORDER BY c DESC, name LIMIT 200").unwrap();
+        st.query_map([], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()).unwrap_or_default()
     }
     pub fn set_speaker(&self, id: &str, key: &str, name: &str) {
         let _ = self.conn.execute("INSERT INTO speakers VALUES(?,?,?) ON CONFLICT(meeting_id,key) DO UPDATE SET name=excluded.name", params![id, key, name]);
@@ -305,6 +476,24 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ignored_speakers_and_merge() {
+        let dir = std::env::temp_dir().join(format!("omn-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("t.sqlite")).unwrap();
+        let m = Meeting { id: "m2".into(), title: "Prayer".into(), status: "transcribed".into(), source: "recording".into(), ..Default::default() };
+        db.save_meeting(&m).unwrap();
+        db.append_segments("m2", &[(0.0, 2.0, "Hello.".into(), Some("S1".into())), (2.0, 4.0, "Hi.".into(), Some("S2".into()))]).unwrap();
+        db.set_speaker("m2", "S1", "Dave"); db.set_speaker("m2", "S2", "Sarah");
+        assert!(db.segments_for_notes("m2").iter().all(|s| s.speaker.is_some()));
+        db.set_speakers_state("m2", "ignored");
+        assert!(db.segments_for_notes("m2").iter().all(|s| s.speaker.is_none()));
+        assert!(db.segments("m2").iter().all(|s| s.speaker.is_some()), "labels are kept, only hidden");
+        db.merge_speaker("m2", "S2", "S1");
+        assert!(db.segments("m2").iter().all(|s| s.speaker.as_deref() == Some("S1")));
+        assert_eq!(db.speakers("m2").len(), 1);
+        assert_eq!(db.known_speaker_names(), vec!["Dave".to_string()]);
+    }
     #[test]
     fn roundtrip_and_fts() {
         let dir = std::env::temp_dir().join(format!("omn-test-{}", uuid::Uuid::new_v4()));

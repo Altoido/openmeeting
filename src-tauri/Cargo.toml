@@ -1,6 +1,6 @@
 [package]
 name = "openmeeting-notes"
-version = "1.4.0"
+version = "1.17.0"
 description = "Free, offline meeting recorder, transcriber and AI note-taker"
 edition = "2021"
 

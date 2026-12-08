@@ -24,9 +24,9 @@ jobs:
     env:
       OMN_UPDATE_REPO: ${{ github.repository }}   # lets the app check this repo's Releases for new versions
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with: { node-version: 22, cache: npm }
 
       - uses: dtolnay/rust-toolchain@stable
@@ -47,6 +47,24 @@ jobs:
         run: |
           if ls src-tauri/binaries/llama-server-${{ matrix.target }}* >/dev/null 2>&1; then echo "engines cached"; exit 0; fi
           ./scripts/build-engines.sh
+
+      - name: Cache speaker engine and models
+        uses: actions/cache@v4
+        with:
+          path: |
+            src-tauri/binaries/sherpa-diarize-*
+            src-tauri/binaries/sherpa-denoise-*
+            src-tauri/binaries/voiceprint-*
+            src-tauri/resources/speaker-models
+            src-tauri/resources/audio-models
+            src-tauri/resources/licenses/sherpa-onnx-LICENSE.txt
+            src-tauri/resources/licenses/pyannote-segmentation-LICENSE.txt
+          key: diarizer-${{ matrix.target }}-${{ hashFiles('scripts/fetch-diarizer.sh', 'tools/voiceprint/**') }}
+
+      - name: Get speaker + audio clean-up engines (sherpa-onnx, prebuilt) and models
+        shell: bash
+        env: { TARGET_TRIPLE: "${{ matrix.target }}" }
+        run: ./scripts/fetch-diarizer.sh
 
       - name: Install app dependencies
         run: npm ci

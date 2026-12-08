@@ -6,3 +6,7 @@ src-tauri/binaries/*
 !src-tauri/binaries/.gitkeep
 engines-build/
 .DS_Store
+src-tauri/resources/speaker-models/
+src-tauri/resources/audio-models/
+tools/voiceprint/target/
+tools/voiceprint-stub/target/

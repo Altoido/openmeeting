@@ -47,15 +47,20 @@
     ],
     "externalBin": [
       "binaries/whisper-cli",
-      "binaries/llama-server"
+      "binaries/llama-server",
+      "binaries/sherpa-diarize",
+      "binaries/sherpa-denoise",
+      "binaries/voiceprint"
     ],
     "resources": {
       "resources/prompts/": "prompts/",
-      "resources/licenses/": "licenses/"
+      "resources/licenses/": "licenses/",
+      "resources/speaker-models/": "speaker-models/",
+      "resources/audio-models/": "audio-models/"
     },
     "category": "Productivity",
     "shortDescription": "Free, offline meeting notes",
-    "copyright": "MIT License. Uses whisper.cpp and llama.cpp (MIT).",
+    "copyright": "MIT License. Uses whisper.cpp and llama.cpp (MIT), sherpa-onnx (Apache-2.0), pyannote segmentation (MIT), 3D-Speaker and DPDFNet (Apache-2.0).",
     "macOS": {
       "minimumSystemVersion": "13.0",
       "entitlements": "entitlements.plist",

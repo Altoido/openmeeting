@@ -17,7 +17,13 @@ const LATENCY: f64 = 0.35;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-pub struct Manifest { pub meeting_id: String, pub title: String, pub started_at: f64, pub channels: u16, pub source: String }
+pub struct Manifest { pub meeting_id: String, pub title: String, pub started_at: f64, pub channels: u16, pub source: String,
+    /// how many people the user said would speak (0 = detect)
+    #[serde(default)] pub people: i64,
+    /// "just the information": skip telling speakers apart
+    #[serde(default)] pub ignore_speakers: bool,
+    /// clean-up choice: 0 = follow Settings, 1 = on, 2 = off
+    #[serde(default)] pub enhance: i64 }
 
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
@@ -76,7 +82,7 @@ fn chunk_writer(folder: &Path, idx: u32, channels: u16) -> Result<hound::WavWrit
         hound::WavSpec { channels, sample_rate: REC_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int })?)
 }
 
-pub fn start(meeting_id: &str, title: &str, source: &str, device_name: Option<String>) -> Result<Session> {
+pub fn start(meeting_id: &str, title: &str, source: &str, device_name: Option<String>, people: i64, ignore_speakers: bool, enhance: i64) -> Result<Session> {
     if crate::sysinfo::free_disk_gb() < 1.0 { bail!("There is less than 1 GB of free disk space. Free up space before recording."); }
     let use_mic = source != "system";
     let use_sys = source != "microphone";
@@ -84,7 +90,7 @@ pub fn start(meeting_id: &str, title: &str, source: &str, device_name: Option<St
     let channels: u16 = if use_mic && use_sys { 2 } else { 1 };
     let folder = crate::paths::in_progress().join(meeting_id);
     std::fs::create_dir_all(&folder)?;
-    let manifest = Manifest { meeting_id: meeting_id.into(), title: title.into(), started_at: crate::db::now(), channels, source: source.into() };
+    let manifest = Manifest { meeting_id: meeting_id.into(), title: title.into(), started_at: crate::db::now(), channels, source: source.into(), people, ignore_speakers, enhance };
     std::fs::write(folder.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
     let shared = Arc::new(Shared { mic: Mutex::new(VecDeque::new()), sys: Mutex::new(VecDeque::new()), stop: AtomicBool::new(false), paused: AtomicBool::new(false),
         mic_peak: AtomicU32::new(0), sys_peak: AtomicU32::new(0), frames: AtomicU64::new(0), warning: Mutex::new(None) });
@@ -232,7 +238,7 @@ mod tests {
     fn finalize_recovers_unfinished_chunk() {
         let dir = std::env::temp_dir().join(format!("omn-rec-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let m = Manifest { meeting_id: "x".into(), title: "t".into(), started_at: 0.0, channels: 1, source: "microphone".into() };
+        let m = Manifest { meeting_id: "x".into(), title: "t".into(), started_at: 0.0, channels: 1, source: "microphone".into(), people: 0, ignore_speakers: false, enhance: 0 };
         let mut w = chunk_writer(&dir, 1, 1).unwrap();
         for i in 0..REC_RATE { w.write_sample((i % 100) as i16).unwrap(); }
         w.finalize().unwrap();

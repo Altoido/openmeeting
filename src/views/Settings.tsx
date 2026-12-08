@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, confirm } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, listen, ModelsState, ModelSpec, Template, bytes, errText } from "../api";
+import { api, listen, ModelsState, ModelSpec, Template, Voice, bytes, errText } from "../api";
 import { Ctx } from "../App";
 
 type DL = Record<string, { received: number; total: number }>;
@@ -80,10 +80,16 @@ export function SettingsView({ ctx }: { ctx: Ctx }) {
   useEffect(loadT, []);
   return <div className="page-pad">
     <h1>Settings</h1>
-    <div className="tabs">{["AI Models", "Processing", "Templates", "Privacy & Storage", "About"].map(t => <button key={t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>{t}</button>)}</div>
+    <div className="tabs">{["AI Models", "Your Team", "Processing", "Templates", "Privacy & Storage", "About"].map(t => <button key={t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>{t}</button>)}</div>
     {tab === "AI Models" && <ModelsPanel ctx={ctx} />}
+    {tab === "Your Team" && <><TeamContext ctx={ctx} /><VoiceLibrary ctx={ctx} /></>}
     {tab === "Processing" && <div className="card form">
       <label><input type="checkbox" checked={s.autoTranscribe} onChange={e => ctx.setSettings({ ...s, autoTranscribe: e.target.checked })} /> Transcribe automatically after recording or import</label>
+      <label><input type="checkbox" checked={s.enhanceAudio} onChange={e => ctx.setSettings({ ...s, enhanceAudio: e.target.checked })} /> Clean up the audio first (noise reduction, speech EQ, evens out quiet and loud voices) — your original recording is kept
+        <span className="muted small"> Default for new meetings; you can choose for each recording or import.</span></label>
+      <label>New meetings: <select value={s.identifySpeakers ? "name" : "ignore"} onChange={e => ctx.setSettings({ ...s, identifySpeakers: e.target.value === "name" })}>
+        <option value="name">Name the speakers (who said what)</option><option value="ignore">Ignore speakers — just the information</option></select>
+        <span className="muted small"> You can still choose for each recording or import.</span></label>
       <label><input type="checkbox" checked={s.autoSummarize} onChange={e => ctx.setSettings({ ...s, autoSummarize: e.target.checked })} /> Create the AI summary and TL;DR automatically</label>
       <label><input type="checkbox" checked={s.autoTitle} onChange={e => ctx.setSettings({ ...s, autoTitle: e.target.checked })} /> Let AI suggest a meeting title (unless you typed one)</label>
       <label>Spoken language <select value={s.language} onChange={e => ctx.setSettings({ ...s, language: e.target.value })}>
@@ -156,4 +162,47 @@ export function SetupWizard({ ctx, onClose }: { ctx: Ctx; onClose: () => void })
       {step < 3 ? <><button className="link" onClick={finish}>Skip setup</button><button className="primary" onClick={() => setStep(step + 1)}>Continue</button></>
         : <button className="primary" onClick={finish}>Start Using OpenMeeting Notes</button>}</div>
   </div></div>;
+}
+
+/** "About your team": names, roles and words the AI should know. */
+function TeamContext({ ctx }: { ctx: Ctx }) {
+  const [text, setText] = useState(ctx.settings.teamContext ?? "");
+  const saved = text === (ctx.settings.teamContext ?? "");
+  return <div className="card form">
+    <h3>About your team</h3>
+    <p className="muted small">Tell the app who usually talks in your meetings and what your words mean. It's used to spell names correctly in transcripts and to understand who is who when writing notes — it is never added to the notes as if it were said. Stays on this computer.</p>
+    <textarea className="teamtext" rows={12} value={text} onChange={e => setText(e.target.value)} placeholder={"Kyle Gibson – communications director, runs the weekly creative meeting\nChris Stephens – video producer\nKristin Kaylor – social media\nChris Velasic – worship pastor (not the same Chris)\nTriple-wide = video across the three screens in the worship center\nYouVersion = the Bible app we use for reading plans\n“See you Sunday” post = the Saturday/Sunday reminder graphic"} />
+    <div className="toolbar"><button className="primary" disabled={saved} onClick={() => ctx.setSettings({ ...ctx.settings, teamContext: text })}>{saved ? "Saved" : "Save"}</button>
+      <span className="muted small">Applies to new transcripts and notes. To redo a meeting's notes, open it and click Regenerate on its Summary tab.</span></div>
+  </div>;
+}
+
+/** People the app recognizes by voice. */
+function VoiceLibrary({ ctx }: { ctx: Ctx }) {
+  const [voices, setVoices] = useState<Voice[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  const [renaming, setRenaming] = useState<[string, string] | null>(null);
+  const load = () => api.voices().then(setVoices).catch(() => {});
+  useEffect(() => { load(); }, []);
+  return <div className="card form">
+    <h3>Voice library</h3>
+    <p className="muted small">When you name the speakers in a meeting, the app remembers what each person sounds like. In later meetings it recognizes them, fills in their names and joins the extra “speakers” that are really them — so you only check, not label everyone again. Voice prints stay on this computer.</p>
+    {voices.length === 0 ? <p className="small">No voices yet. Name the speakers in a meeting (with “Remember these voices” ticked), or learn from meetings you've already named:</p>
+      : <table className="voices"><tbody>{voices.map(v => <tr key={v.name}>
+          <td>{renaming?.[0] === v.name
+            ? <input autoFocus value={renaming[1]} onChange={e => setRenaming([v.name, e.target.value])} onBlur={() => setRenaming(null)}
+                onKeyDown={async e => { if (e.key === "Escape") setRenaming(null); if (e.key === "Enter" && renaming[1].trim()) { try { await api.voiceRename(v.name, renaming[1].trim()); setRenaming(null); load(); } catch (err) { ctx.toast(errText(err)); } } }} />
+            : <b>{v.name}</b>}</td>
+          <td className="muted small">learned from {v.meetings} meeting{v.meetings === 1 ? "" : "s"} · {Math.round(v.seconds)} s of voice</td>
+          <td className="right">
+            <button className="link small" onClick={() => setRenaming([v.name, v.name])}>Rename</button>
+            <button className="link small danger" onClick={async () => { if (await confirm(`Forget ${v.name}'s voice? Meetings keep their names; new meetings won't recognize ${v.name} until you name them again.`)) { await api.voiceDelete(v.name); load(); } }}>Forget</button>
+          </td></tr>)}</tbody></table>}
+    <div className="toolbar">
+      <button disabled={busy} onClick={async () => { setBusy(true); setNote("Listening to your named meetings… this can take a few minutes."); try { const n = await api.voicesLearn(); setNote(n ? `Learned ${n} voice${n === 1 ? "" : "s"}.` : "Nothing new to learn — named meetings are already in the library."); load(); } catch (e) { setNote(errText(e)); } setBusy(false); }}>
+        Learn from meetings I've already named</button>
+      <span className="muted small">{note}</span>
+    </div>
+  </div>;
 }
